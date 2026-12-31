@@ -2379,7 +2379,100 @@ HRESULT Unattended::i_innerDetectIsoOSLinux(RTVFS hVfsIso, DETECTBUFFER *pBuf)
     vrc = RTVfsQueryLabel(hVfsIso, true /*fAlternative*/, szVolumeId, sizeof(szVolumeId), NULL);
     if (RT_SUCCESS(vrc) && RTStrStartsWith(szVolumeId, "Fedora-"))
         return i_innerDetectIsoOSLinuxFedora(hVfsIso, pBuf, &szVolumeId[sizeof("Fedora-") - 1]);
-    return S_FALSE;
+
+    /*
+     * Arch Linux (archiso) images have no .disk/info nor dists/ folder, but
+     * use a volume ID of the form "ARCH_YYYYMM" and an "arch/" folder.
+     */
+    return i_innerDetectIsoOSLinuxArch(hVfsIso, pBuf, RT_SUCCESS(vrc) ? szVolumeId : NULL);
+}
+
+
+/**
+ * Detects Arch Linux (archiso based) ISO images.
+ *
+ * Layout of an official Arch Linux ISO (e.g. archlinux-2026.12.01-x86_64.iso):
+ *  - Volume ID:            ARCH_202612
+ *  - arch/version:         2026.12.01
+ *  - arch/boot/x86_64/     vmlinuz-linux, initramfs-linux.img
+ *  - arch/x86_64/          airootfs.sfs
+ *
+ * @returns COM status code.
+ * @retval  S_OK if detected (arch included).
+ * @retval  S_FALSE if not an Arch Linux ISO.
+ *
+ * @param   hVfsIso     The ISO file system.
+ * @param   pBuf        Read buffer.
+ * @param   pszVolId    The primary volume ID, NULL if not available.
+ */
+HRESULT Unattended::i_innerDetectIsoOSLinuxArch(RTVFS hVfsIso, DETECTBUFFER *pBuf, const char *pszVolId)
+{
+    PRTFSOBJINFO pObjInfo = (PRTFSOBJINFO)&pBuf->ab[0];
+    AssertCompile(sizeof(*pBuf) > sizeof(*pObjInfo));
+
+    /*
+     * Must have the arch/ directory, plus either the archiso volume ID or the
+     * arch/version file, so we don't misdetect random ISOs with an 'arch' folder.
+     */
+    int vrc = RTVfsQueryPathInfo(hVfsIso, "arch", pObjInfo, RTFSOBJATTRADD_NOTHING, RTPATH_F_ON_LINK);
+    if (RT_FAILURE(vrc) || !RTFS_IS_DIRECTORY(pObjInfo->Attr.fMode))
+        return S_FALSE;
+
+    bool const fArchVolId = pszVolId && RTStrNICmp(pszVolId, RT_STR_TUPLE("ARCH_")) == 0;
+
+    RTVFSFILE hVfsFile;
+    vrc = RTVfsFileOpen(hVfsIso, "arch/version", RTFILE_O_READ | RTFILE_O_DENY_NONE | RTFILE_O_OPEN, &hVfsFile);
+    bool const fHaveVersionFile = RT_SUCCESS(vrc);
+    if (fHaveVersionFile)
+    {
+        size_t cbRead = 0;
+        vrc = RTVfsFileRead(hVfsFile, pBuf->sz, sizeof(*pBuf) - 1, &cbRead);
+        pBuf->sz[RT_SUCCESS(vrc) ? cbRead : 0] = '\0';
+        RTVfsFileRelease(hVfsFile);
+
+        char *pszVersion = RTStrStrip(pBuf->sz);
+        char *pszEol = strpbrk(pszVersion, "\r\n");
+        if (pszEol)
+            *pszEol = '\0';
+        if (*pszVersion && RTStrValidateEncoding(pszVersion) == VINF_SUCCESS)
+        {
+            LogRelFlow(("Unattended: Arch Linux: arch/version=%s\n", pszVersion));
+            try { mStrDetectedOSVersion = pszVersion; }
+            catch (std::bad_alloc &) { return E_OUTOFMEMORY; }
+        }
+    }
+
+    if (!fArchVolId && !fHaveVersionFile)
+        return S_FALSE;
+
+    mEnmOsType = VBOXOSTYPE_ArchLinux;
+
+    /*
+     * Figure out the architecture from the boot directory layout.
+     */
+    static struct { const char *pszDir; VBOXOSTYPE fArch; } const s_aArchDirs[] =
+    {
+        { "arch/boot/x86_64",  VBOXOSTYPE_x64 },
+        { "arch/x86_64",       VBOXOSTYPE_x64 },
+        { "arch/boot/aarch64", VBOXOSTYPE_arm64 },
+        { "arch/aarch64",      VBOXOSTYPE_arm64 },
+        { "arch/boot/i686",    VBOXOSTYPE_x86 },
+        { "arch/i686",         VBOXOSTYPE_x86 },
+    };
+    for (size_t i = 0; i < RT_ELEMENTS(s_aArchDirs); i++)
+    {
+        vrc = RTVfsQueryPathInfo(hVfsIso, s_aArchDirs[i].pszDir, pObjInfo, RTFSOBJATTRADD_NOTHING, RTPATH_F_ON_LINK);
+        if (RT_SUCCESS(vrc) && RTFS_IS_DIRECTORY(pObjInfo->Attr.fMode))
+        {
+            mEnmOsType = (VBOXOSTYPE)(VBOXOSTYPE_ArchLinux | s_aArchDirs[i].fArch);
+            return S_OK;
+        }
+    }
+
+    /* Official Arch Linux ISOs are x86_64 only, so assume that. */
+    LogRel(("Unattended: Arch Linux: Could not determine architecture, assuming x86_64\n"));
+    mEnmOsType = VBOXOSTYPE_ArchLinux_x64;
+    return S_OK;
 }
 
 
